@@ -1488,18 +1488,32 @@ service cloud.firestore {
         return !isNaN(dt.getTime()) && dt.getMonth() + 1 === Number(m[2]) && dt.getDate() === Number(m[3]);
       }
       function fixImportedEpisodeDates(ep, stat) {
+        if (!ep.importedAt) return;
+        // Ngày nhập gốc (cột đầu file) không bao giờ bị sửa; chỉ gỡ lại lỗi cộng nhầm năm của bản 17/12 (ngày rơi vào tương lai)
+        const undoFuture = (d) => {
+          if (d && isValidISO(d) && d > TODAY) { const c = (Number(d.slice(0, 4)) - 1) + d.slice(4); if (isValidISO(c) && c <= TODAY) { stat.fixed++; return c; } }
+          return d;
+        };
+        if (ep.importRowDate) ep.importRowDate = undoFuture(ep.importRowDate);
+        if (ep.createdDate) ep.createdDate = undoFuture(ep.createdDate);
         const ref = importRowDate(ep);
-        if (!ep.importedAt || !ref) return;
+        if (!ref) return;
         const fx = (d) => {
           if (!d) return d;
           if (!isValidISO(d)) { if (/^\d{4}-\d{2}-\d{2}$/.test(d)) { stat.invalid++; return null; } return d; }
+          // Dữ liệu nhập từ file đều là quá khứ: ngày rơi vào tương lai (sau hôm nay) chắc chắn bị cộng nhầm năm → lùi 1 năm
+          if (d > TODAY) {
+            const c0 = (Number(d.slice(0, 4)) - 1) + d.slice(4);
+            if (isValidISO(c0) && c0 <= TODAY) { stat.fixed++; return c0; }
+          }
           if (d > shiftDate(ref, 60)) {
             const c = (Number(d.slice(0, 4)) - 1) + d.slice(4);
             if (isValidISO(c) && c <= ref) { stat.fixed++; return c; }
           }
-          if (d < shiftDate(ref, -300)) {
+          // Ngày bị lùi nhầm 1 năm (vd "02/12" ở dòng nhập 01/12 thành năm trước) → chỉ sửa khi biết chắc ngày gốc của dòng (importRowDate)
+          if (ep.importRowDate && d < shiftDate(ep.importRowDate, -300)) {
             const c2 = (Number(d.slice(0, 4)) + 1) + d.slice(4);
-            if (isValidISO(c2) && c2 > ref && c2 <= shiftDate(ref, 60)) { stat.fixed++; return c2; }
+            if (isValidISO(c2) && c2 > ep.importRowDate && c2 <= shiftDate(ep.importRowDate, 60) && c2 <= TODAY) { stat.fixed++; return c2; }
           }
           return d;
         };
@@ -1519,7 +1533,9 @@ service cloud.firestore {
           ['orderDate', 'resultDate'].forEach(f => { if (mc[f]) { const n = fx(mc[f]); mc[f] = n || ''; } });
         });
         (ep.tdmHistory || []).forEach(h => { if (h.date) { const n = fx(h.date); h.date = n || ''; } });
-        (ep.clinical || []).forEach(c => { if (c.date) { const n = fx(c.date); c.date = n || ref; } });
+        // Mục lâm sàng của dòng nhập mang đúng ngày ở cột đầu file → không sửa, chỉ gỡ lỗi ngày tương lai
+        (ep.clinical || []).forEach(c => { if (c.date) c.date = undoFuture(c.date); });
+        (ep.interventions || []).forEach(it => { if (it.dateISO) it.dateISO = undoFuture(it.dateISO); });
         delete ep.importedEntryDates; // tính lại ở lần hiển thị bảng
       }
       window.fixImportedDateYears = function () {
