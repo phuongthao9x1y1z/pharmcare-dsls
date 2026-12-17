@@ -3711,8 +3711,10 @@ service cloud.firestore {
       function getAllInterventionsFlat(monthFilter) {
         const rows = [];
         patients.forEach(p => {
+          const dupHide = duplicateImportedEpIds(p);
           (p.episodes || []).forEach(ep => {
             (ep.interventions || []).forEach(i => {
+              if (dupHide.has(ep.id) && String(i.id || '') === 'int_' + ep.id) return; // dòng nhập trùng từ file theo dõi
               const m = inferMonthFromIntervention(i);
               if (monthFilter && m !== monthFilter) return;
               rows.push(formatInterventionRowForSheet(p, ep, i));
@@ -4643,17 +4645,44 @@ service cloud.firestore {
         return '';
       }
       function fmtDDMMYY(iso) { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || '')); return m ? `${m[3]}/${m[2]}/${m[1].slice(2)}` : (iso || ''); }
+      // Chữ ký nội dung gốc của 1 dòng nhập từ file theo dõi (để nhận ra dòng bị nhập trùng khi nhập lại file)
+      function importedEpSignature(ep) {
+        const meds = (ep.medications || []).filter(m => m.rawDisplay).map(m => normText(m.rawDisplay)).sort().join('|');
+        const cl = (ep.clinical || []).filter(c => String(c.id || '').startsWith('cl_')).map(c => normText(c.symptoms || '')).join('|');
+        const it = (ep.interventions || []).filter(i => String(i.id || '').startsWith('int_')).map(i => normText(i.vanDeCanThiep || '')).join('|');
+        const rd = ep.reportDraft ? normText(ep.reportDraft.vanDeCanThiep || '') : '';
+        return [importRowDate(ep), meds, cl, it || rd, normText(ep.tableNote || '')].join('#');
+      }
+      // Các đợt nhập trùng (cùng BN, cùng ngày nhập, cùng nội dung gốc): chỉ hiện 1 dòng, ưu tiên đợt có Số BA / có dữ liệu nhập thêm
+      function duplicateImportedEpIds(p) {
+        const groups = new Map();
+        (p.episodes || []).forEach(ep => {
+          if (!ep.importedAt) return;
+          const k = importedEpSignature(ep);
+          if (!groups.has(k)) groups.set(k, []);
+          groups.get(k).push(ep);
+        });
+        const hide = new Set();
+        groups.forEach(list => {
+          if (list.length < 2) return;
+          const score = (e) => (e.soBenhAn ? 4 : 0) + (e.legacyRowDeleted ? -8 : 0) + Math.min(3, (e.interventions || []).length + (e.clinical || []).length + (e.tdmHistory || []).length) ;
+          const keep = list.slice().sort((a, b) => score(b) - score(a))[0];
+          list.forEach(e => { if (e !== keep) hide.add(e.id); });
+        });
+        return hide;
+      }
       function buildTable29Rows() {
         const rows = [];
         patients.forEach(p => {
           const age = getPatientAge(p);
+          const dupHide = duplicateImportedEpIds(p);
           (p.episodes || []).forEach(ep => {
             const base = { ptId: p.id, epId: ep.id, status: ep.status, soBenhAn: ep.soBenhAn || '', maBN: p.id, hoTen: displayPatientName(p), namSinh: p.namSinh, gioiTinh: p.gioiTinh, age, weight: p.weight || '', bacSi: ep.bacSi || '', hasUtql: epHasUTQL(ep), hasVanco: epHasVanco(ep), pendingMicro: epHasPendingMicro(ep) };
             let dates = epEntryDates(ep);
             if (ep.importedAt) {
               // Dòng gốc từ file = 1 dòng tại ngày nhập; dữ liệu nhập SAU ngày đó tạo dòng riêng theo ngày
               const lr = legacyImportedRow(p, ep);
-              if (!ep.legacyRowDeleted) rows.push(Object.assign({}, base, lr, { receiveDate: lr.rowDate }));
+              if (!ep.legacyRowDeleted && !dupHide.has(ep.id)) rows.push(Object.assign({}, base, lr, { receiveDate: lr.rowDate }));
               const cut = importRowDate(ep);
               dates = dates.filter(d => cut && d > cut);
             }
@@ -5381,7 +5410,8 @@ service cloud.firestore {
             patients.unshift(pt);
           } else {
             if (r.hoTen && (!pt.hoTen || /^BN #/.test(pt.hoTen))) pt.hoTen = r.hoTen; // lấy tên từ file theo dõi khi máy chưa có tên
-            const dup = (pt.episodes || []).find(e => e.createdDate === r.receiveDate && (e.soBenhAn || '') === (r.soBenhAn || ''));
+            const sigNew = importedEpSignature(newEp);
+            const dup = (pt.episodes || []).find(e => (e.createdDate === r.receiveDate && (e.soBenhAn || '') === (r.soBenhAn || '')) || (e.importedAt && importedEpSignature(e) === sigNew));
             if (!dup) {
               pt.episodes.unshift(newEp);
               if (r.status === 'active') pt.activeEpisodeId = epId;
