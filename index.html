@@ -1341,7 +1341,7 @@ service cloud.firestore {
       // 3) Đợt không có dữ liệu phát thuốc (nhập từ file theo dõi): tính từ ngày có dữ liệu cuối; 3 ngày HIS sau đó, hoặc dữ liệu mới nhất cách hiện tại > 30 ngày.
       function runAutoDischarge() {
         const his = getHisDataDays().filter(d => d <= TODAY);
-        let closed = 0;
+        let closed = 0, reopened = 0;
         // Đợt đã đóng: thuốc nhập tay/từ file (không có dữ liệu phát) coi như ngưng từ ngày đóng đợt
         const stopLegacyMeds = (ep) => {
           const stopAt = ep.closedDate || epLastActivity(ep);
@@ -1349,10 +1349,21 @@ service cloud.firestore {
           (ep.medications || []).forEach(m => { if (!medIsDispenseBased(m) && !m.manualStopDate) m.manualStopDate = stopAt; });
         };
         patients.forEach(p => (p.episodes || []).forEach(ep => {
+          // Sửa lỗi 18/12: đợt bị tự đóng vì "phát thuốc ra viện" ngay trong ngày phát (chưa có ngày HIS nào sau đó) → mở lại
+          if (ep.status === 'closed' && ep.closedReason === 'auto_dc' && ep.closedDate && !his.some(d => d > ep.closedDate)) {
+            ep.status = 'active'; ep.closedReason = ''; ep.closedDate = ''; reopened++;
+          }
+          // Sửa lỗi 18/12: đợt bị đóng do có Số BA mới (bản cũ đóng không ghi lý do) nhưng vẫn được phát thuốc ở ngày HIS mới nhất → mở lại
+          const lastHis = his[his.length - 1];
+          if (ep.status === 'closed' && (!ep.closedReason || ep.closedReason === 'new_ba') && lastHis && !ep.importedAt) {
+            const li = epLastDispenseInfo(ep);
+            if (li && li.date >= lastHis) { ep.status = 'active'; ep.closedReason = ''; ep.closedDate = ''; reopened++; }
+          }
           if (ep.status === 'closed') { stopLegacyMeds(ep); return; }
           const reo = ep.reopenedDate || '';
           const info = epLastDispenseInfo(ep);
-          if (info && info.date >= reo && (info.maxAbx >= 5 || info.maxAny > 10)) {
+          // Phát thuốc ra viện: chỉ kết luận khi đã có ít nhất 1 ngày HIS SAU ngày phát cuối mà BN không được phát gì
+          if (info && info.date >= reo && (info.maxAbx >= 5 || info.maxAny > 10) && his.some(d => d > info.date)) {
             ep.status = 'closed'; ep.closedReason = 'auto_dc'; ep.closedDate = info.date;
             closed++; return;
           }
@@ -1370,6 +1381,7 @@ service cloud.firestore {
             stopLegacyMeds(ep);
           }
         }));
+        if (reopened) { saveAllData(); setTimeout(() => showToast(`Đã mở lại ${reopened} đợt bị đóng nhầm (vẫn đang được phát thuốc).`, 'info'), 2500); }
         return closed;
       }
       window.reopenEpisode = function (ptId, epId) {
@@ -2176,7 +2188,7 @@ service cloud.firestore {
                     </option>
                   `).join('')}
                 </select>
-                ${ep.status === 'closed' ? `<span class="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold">Đã đóng / Ra viện${ep.closedReason === 'auto' ? ' (tự động: 3 ngày HIS không phát thuốc)' : ep.closedReason === 'auto_dc' ? ' (tự động: phát thuốc ra viện nhiều ngày)' : ep.closedReason === 'auto_old' ? ' (tự động: không có dữ liệu mới > 1 tháng)' : ''}</span> <button onclick="reopenEpisode('${p.id}', '${ep.id}')" class="px-1.5 py-0.5 rounded border border-emerald-400 text-emerald-700 text-[10px] font-bold hover:bg-emerald-50">Mở lại đợt</button>` : `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">Đang điều trị</span> <button onclick="closeEpisodeManual('${p.id}', '${ep.id}')" class="px-1.5 py-0.5 rounded border border-slate-300 text-slate-500 text-[10px] hover:bg-slate-50">Đóng đợt</button>`}
+                ${ep.status === 'closed' ? `<span class="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold">Đã đóng / Ra viện${ep.closedReason === 'auto' ? ' (tự động: 3 ngày HIS không phát thuốc)' : ep.closedReason === 'auto_dc' ? ' (tự động: phát thuốc ra viện nhiều ngày)' : ep.closedReason === 'auto_old' ? ' (tự động: không có dữ liệu mới > 1 tháng)' : ep.closedReason === 'new_ba' ? ' (tự động: có Số BA mới)' : ep.closedReason === 'manual' ? ' (bà đóng tay)' : ''}</span> <button onclick="reopenEpisode('${p.id}', '${ep.id}')" class="px-1.5 py-0.5 rounded border border-emerald-400 text-emerald-700 text-[10px] font-bold hover:bg-emerald-50">Mở lại đợt</button>` : `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">Đang điều trị</span> <button onclick="closeEpisodeManual('${p.id}', '${ep.id}')" class="px-1.5 py-0.5 rounded border border-slate-300 text-slate-500 text-[10px] hover:bg-slate-50">Đóng đợt</button>`}
                 ${eps.length > 1 ? `<span class="text-[11px] text-sky-700 font-medium">(${eps.length} đợt)</span>` : ''}
               </div>
               <button onclick="openNewEpisodeModal()" class="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-semibold shrink-0">
@@ -6062,7 +6074,13 @@ service cloud.firestore {
             }
           }
           if (!ep) {
-            (pt.episodes || []).forEach(oldEp => { oldEp.status = 'closed'; });
+            // Số BA mới: chỉ đóng đợt cũ không còn được phát thuốc từ ngày này trở đi (sửa 18/12: cùng ngày có 2 Số BA thì không đóng đợt đang phát)
+            (pt.episodes || []).forEach(oldEp => {
+              if (oldEp.status === 'closed') return;
+              const lastDisp = (epLastDispenseInfo(oldEp) || {}).date || '';
+              if (lastDisp && lastDisp >= r.ngay) return;
+              oldEp.status = 'closed'; oldEp.closedReason = 'new_ba'; oldEp.closedDate = r.ngay;
+            });
             ep = {
               id: 'ep_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
               soBenhAn: r.soBenhAn, khoa: r.khoa, status: 'active', isTracked: false,
@@ -6075,6 +6093,8 @@ service cloud.firestore {
             pt.activeEpisodeId = ep.id;
             newEpisodesCount++;
           } else {
+            // Đợt bị đóng vì có Số BA mới nhưng hôm nay vẫn được phát thuốc theo Số BA này → mở lại
+            if (ep.status === 'closed' && ep.closedReason !== 'manual' && !(ep.closedReason || '').startsWith('auto') && r.ngay >= (ep.closedDate || '')) { ep.status = 'active'; ep.closedReason = ''; ep.closedDate = ''; }
             if (!ep.dispenseDates) ep.dispenseDates = [];
             if (!ep.dispenseDates.includes(r.ngay)) ep.dispenseDates.push(r.ngay);
             if (!ep.importedAt && r.ngay < (ep.createdDate || r.ngay)) ep.createdDate = r.ngay; // không đổi ngày của dòng nhập từ file theo dõi
