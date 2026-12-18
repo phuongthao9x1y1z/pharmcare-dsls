@@ -2224,6 +2224,7 @@ service cloud.firestore {
       window.updateEpisodeField = function (field, val) {
         const ep = getCurrentEpisode();
         if (!ep) return;
+        if (field === 'bacSi' && String(ep.bacSi || '') !== String(val || '')) ep.bacSiManual = !!String(val || '').trim();
         ep[field] = val;
         markEpisodeTracked(ep);
         saveAllData();
@@ -2270,7 +2271,7 @@ service cloud.firestore {
         }
         const newEp = {
           id: 'ep_' + Date.now(), soBenhAn: soBA, khoa: '', status: 'active', createdDate: cDate,
-          bacSi, isSevereFollowup: false, severeReason: '', tableNote: '', chanDoan,
+          bacSi, bacSiManual: !!bacSi, isSevereFollowup: false, severeReason: '', tableNote: '', chanDoan,
           dispenseDates: [cDate], reviewedDates: [cDate], medications: meds,
           labs: { dates: [] }, microbiology: [], tdmHistory: [], clinical: [],
           reportDraft: {}, interventions: []
@@ -5841,6 +5842,7 @@ service cloud.firestore {
           if (!pt || !ep) return;
           pt.hoTen = hoTen; pt.namSinh = namSinh; pt.gioiTinh = gioiTinh; pt.weight = weight;
           if (!rowDate) { ep.createdDate = receiveDate; if (ep.importedAt) ep.importRowDate = receiveDate; }
+          if (String(ep.bacSi || '') !== bacSi) ep.bacSiManual = !!bacSi;
           ep.soBenhAn = soBenhAn; ep.bacSi = bacSi; ep.tableNote = tableNote;
           if (isClosed && ep.status !== 'closed') { ep.status = 'closed'; ep.closedReason = 'manual'; ep.closedDate = rowDate || receiveDate; }
           else if (!isClosed && ep.status === 'closed') { ep.status = 'active'; ep.closedReason = ''; ep.closedDate = ''; ep.reopenedDate = workingDate; }
@@ -6039,6 +6041,7 @@ service cloud.firestore {
         }
         let newEpisodesCount = 0;
         const touchedThisImport = new Set();
+        const bsTouched = new Set(), bsEps = new Set();
 
         parsedHISRows.forEach(r => {
           let pt = patients.find(p => p.id === r.maYTe);
@@ -6097,10 +6100,19 @@ service cloud.firestore {
             if (!ep.dispenseDates) ep.dispenseDates = [];
             if (!ep.dispenseDates.includes(r.ngay)) ep.dispenseDates.push(r.ngay);
             if (!ep.importedAt && r.ngay < (ep.createdDate || r.ngay)) ep.createdDate = r.ngay; // không đổi ngày của dòng nhập từ file theo dõi
-            if (r.bacSi && !ep.bacSi) ep.bacSi = r.bacSi;
+            if (r.bacSi && !ep.bacSi && !ep.bacSiManual) ep.bacSi = r.bacSi;
             if (r.chanDoan && (!ep.chanDoan || ep.chanDoan === 'Đang theo dõi')) ep.chanDoan = r.chanDoan;
           }
 
+          // Đếm số dòng thuốc mỗi BS kê cho đợt này theo ngày (nhập lại cùng ngày: ghi đè) — chốt 18/12: BS ĐT = BS kê nhiều thuốc nhất
+          if (r.bacSi) {
+            if (!ep.hisBsByDate) ep.hisBsByDate = {};
+            const bsKey = `${ep.id}|${r.ngay}`;
+            if (!bsTouched.has(bsKey)) { bsTouched.add(bsKey); ep.hisBsByDate[r.ngay] = {}; }
+            const dm = ep.hisBsByDate[r.ngay];
+            dm[r.bacSi] = (dm[r.bacSi] || 0) + 1;
+            bsEps.add(ep);
+          }
           const ex = ep.medications.find(m => normText(m.activeIngredient) === normText(r.activeIngredient));
           const touchKey = `${ep.id}|${normText(r.activeIngredient)}|${r.ngay}`;
           const firstTouch = !touchedThisImport.has(touchKey);
@@ -6125,6 +6137,13 @@ service cloud.firestore {
           }
         });
 
+        bsEps.forEach(ep => {
+          if (ep.bacSiManual) return; // bà đã tự sửa tên BS → giữ nguyên
+          const tot = {}, last = {};
+          Object.keys(ep.hisBsByDate || {}).forEach(d => Object.entries(ep.hisBsByDate[d] || {}).forEach(([n, c]) => { tot[n] = (tot[n] || 0) + c; if (d > (last[n] || '')) last[n] = d; }));
+          const best = Object.keys(tot).sort((a, b) => (tot[b] - tot[a]) || (last[b] || '').localeCompare(last[a] || ''))[0];
+          if (best) ep.bacSi = best;
+        });
         const autoClosed = runAutoDischarge();
         if (autoClosed) setTimeout(() => showToast(`Tự đóng ${autoClosed} đợt điều trị (3 ngày có dữ liệu HIS liên tiếp không phát thuốc).`, 'info'), 1800);
         saveAllData();
