@@ -608,7 +608,9 @@
       </div>
       <div class="p-5 overflow-y-auto space-y-2.5 text-xs">
         <p class="text-slate-700">Dán vào <b>Tiện ích mở rộng → Apps Script</b> của file Google Sheet chung rồi triển khai Web App (chọn quyền <i>Anyone</i>):</p>
-        <pre id="apps-script-code" class="bg-slate-900 text-teal-200 p-3.5 rounded-xl overflow-x-auto text-[11px] font-mono leading-relaxed">function doPost(e) {
+        <pre id="apps-script-code" class="bg-slate-900 text-teal-200 p-3.5 rounded-xl overflow-x-auto text-[11px] font-mono leading-relaxed">/** @OnlyCurrentDoc */
+// Chỉ xin quyền trên đúng file Sheet này, không đụng file khác
+function doPost(e) {
   var lock = LockService.getScriptLock();
   lock.tryLock(10000);
   try {
