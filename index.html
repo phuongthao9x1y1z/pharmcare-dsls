@@ -1349,10 +1349,6 @@ service cloud.firestore {
           (ep.medications || []).forEach(m => { if (!medIsDispenseBased(m) && !m.manualStopDate) m.manualStopDate = stopAt; });
         };
         patients.forEach(p => (p.episodes || []).forEach(ep => {
-          // Sửa lỗi 18/12: đợt bị tự đóng vì "phát thuốc ra viện" ngay trong ngày phát (chưa có ngày HIS nào sau đó) → mở lại
-          if (ep.status === 'closed' && ep.closedReason === 'auto_dc' && ep.closedDate && !his.some(d => d > ep.closedDate)) {
-            ep.status = 'active'; ep.closedReason = ''; ep.closedDate = ''; reopened++;
-          }
           // Sửa lỗi 18/12: đợt bị đóng do có Số BA mới (bản cũ đóng không ghi lý do) nhưng vẫn được phát thuốc ở ngày HIS mới nhất → mở lại
           const lastHis = his[his.length - 1];
           if (ep.status === 'closed' && (!ep.closedReason || ep.closedReason === 'new_ba') && lastHis && !ep.importedAt) {
@@ -1362,8 +1358,7 @@ service cloud.firestore {
           if (ep.status === 'closed') { stopLegacyMeds(ep); return; }
           const reo = ep.reopenedDate || '';
           const info = epLastDispenseInfo(ep);
-          // Phát thuốc ra viện: chỉ kết luận khi đã có ít nhất 1 ngày HIS SAU ngày phát cuối mà BN không được phát gì
-          if (info && info.date >= reo && (info.maxAbx >= 5 || info.maxAny > 10) && his.some(d => d > info.date)) {
+          if (info && info.date >= reo && (info.maxAbx >= 5 || info.maxAny > 10)) {
             ep.status = 'closed'; ep.closedReason = 'auto_dc'; ep.closedDate = info.date;
             closed++; return;
           }
@@ -2188,7 +2183,7 @@ service cloud.firestore {
                     </option>
                   `).join('')}
                 </select>
-                ${ep.status === 'closed' ? `<span class="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold">Đã đóng / Ra viện${ep.closedReason === 'auto' ? ' (tự động: 3 ngày HIS không phát thuốc)' : ep.closedReason === 'auto_dc' ? ' (tự động: phát thuốc ra viện nhiều ngày)' : ep.closedReason === 'auto_old' ? ' (tự động: không có dữ liệu mới > 1 tháng)' : ep.closedReason === 'new_ba' ? ' (tự động: có Số BA mới)' : ep.closedReason === 'manual' ? ' (bà đóng tay)' : ''}</span> <button onclick="reopenEpisode('${p.id}', '${ep.id}')" class="px-1.5 py-0.5 rounded border border-emerald-400 text-emerald-700 text-[10px] font-bold hover:bg-emerald-50">Mở lại đợt</button>` : `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">Đang điều trị</span> <button onclick="closeEpisodeManual('${p.id}', '${ep.id}')" class="px-1.5 py-0.5 rounded border border-slate-300 text-slate-500 text-[10px] hover:bg-slate-50">Đóng đợt</button>`}
+                ${ep.status === 'closed' ? `<span class="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold">Đã đóng / Ra viện${ep.closedReason === 'auto' ? ' (tự động: 3 ngày HIS không phát thuốc)' : ep.closedReason === 'auto_dc' ? ' (tự động: phát thuốc ra viện nhiều ngày)' : ep.closedReason === 'auto_old' ? ' (tự động: không có dữ liệu mới > 1 tháng)' : ep.closedReason === 'new_ba' ? ' (tự động: có Số BA mới)' : ep.closedReason === 'new_ep' ? ' (do bấm Tạo đợt mới)' : ep.closedReason === 'manual' ? ' (bà đóng tay)' : ''}</span> <button onclick="reopenEpisode('${p.id}', '${ep.id}')" class="px-1.5 py-0.5 rounded border border-emerald-400 text-emerald-700 text-[10px] font-bold hover:bg-emerald-50">Mở lại đợt</button>` : `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">Đang điều trị</span> <button onclick="closeEpisodeManual('${p.id}', '${ep.id}')" class="px-1.5 py-0.5 rounded border border-slate-300 text-slate-500 text-[10px] hover:bg-slate-50">Đóng đợt</button>`}
                 ${eps.length > 1 ? `<span class="text-[11px] text-sky-700 font-medium">(${eps.length} đợt)</span>` : ''}
               </div>
               <button onclick="openNewEpisodeModal()" class="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-semibold shrink-0">
@@ -2259,7 +2254,7 @@ service cloud.firestore {
         const chanDoan = fd.get('chanDoan').trim();
         const fm = fd.get('firstMed').trim();
 
-        (p.episodes || []).forEach(ep => { ep.status = 'closed'; });
+        (p.episodes || []).forEach(ep => { if (ep.status !== 'closed') { ep.status = 'closed'; ep.closedReason = 'new_ep'; ep.closedDate = cDate; } });
         const meds = [];
         if (fm) {
           const cls = classifyDrug(fm, fm);
@@ -5844,7 +5839,8 @@ service cloud.firestore {
           pt.hoTen = hoTen; pt.namSinh = namSinh; pt.gioiTinh = gioiTinh; pt.weight = weight;
           if (!rowDate) { ep.createdDate = receiveDate; if (ep.importedAt) ep.importRowDate = receiveDate; }
           ep.soBenhAn = soBenhAn; ep.bacSi = bacSi; ep.tableNote = tableNote;
-          ep.status = isClosed ? 'closed' : 'active';
+          if (isClosed && ep.status !== 'closed') { ep.status = 'closed'; ep.closedReason = 'manual'; ep.closedDate = rowDate || receiveDate; }
+          else if (!isClosed && ep.status === 'closed') { ep.status = 'active'; ep.closedReason = ''; ep.closedDate = ''; ep.reopenedDate = workingDate; }
           ep.utqlFirstLineFlag = utqlFirstLine;
           ep.isTracked = true;
         } else {
