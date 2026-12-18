@@ -3966,6 +3966,31 @@ service cloud.firestore {
       }
       // TDM chỉ tính là dữ liệu nhập (tạo dòng) khi đã có KQ đo; lịch đo ở tương lai chưa tính (Huy chốt 18/12/2026)
       function tdmHasResult(h) { return !!h && h.status !== 'Chưa có KQ' && h.resultSummary !== 'Chưa đo' && (!h.date || h.date <= TODAY); }
+      // Ngày không nhập CLS mới: lấy KQ mới nhất tính tới ngày đó, theo từng nhóm (CTM, CRP, PCT, SCr) (Huy chốt 18/12/2026)
+      const LAB_GROUP_KEYS = [['wbc', 'neuPct', 'neuAbs', 'hgb', 'plt'], ['crp'], ['pct'], ['scr']];
+      function labGroupDatesFor(ep, D, keys) {
+        const labs = ep.labs || {};
+        const has = L => keys.some(k => labs[k] && labs[k][L] !== undefined && labs[k][L] !== '');
+        const fresh = labDatesShownOn(ep, D).filter(has);
+        if (fresh.length) return fresh;
+        const old = (labs.dates || []).filter(L => L <= D && has(L)).sort().pop();
+        return old ? [old] : [];
+      }
+      function epLabsLatestOn(ep, D) {
+        const out = [];
+        LAB_GROUP_KEYS.forEach(keys => {
+          const Ls = labGroupDatesFor(ep, D, keys);
+          Ls.slice().reverse().forEach(L => epLabsOnDate(ep, L).filter(x => keys.includes(x.key)).forEach(x => out.push(Object.assign({}, x, { dt: L }))));
+        });
+        return out;
+      }
+      // Vi sinh hiện ở dòng ngày D: mẫu chỉ định/có KQ đúng ngày D; nếu không có thì KQ trong cùng đợt điều trị, không cũ hơn 15 ngày
+      function microShownOn(ep, D) {
+        const same = (ep.microbiology || []).filter(mc => mc.orderDate === D || mc.resultDate === D);
+        const list = same.length ? same : (ep.microbiology || []).filter(mc => { const d = (mc.resultDate && mc.resultDate <= D) ? mc.resultDate : mc.orderDate; return d && d <= D && dayDiff(d, D) <= 15; });
+        // KQ có sau ngày D thì ở dòng ngày D vẫn là "chờ KQ"
+        return list.map(mc => (mc.resultDate && mc.resultDate > D) ? Object.assign({}, mc, { resultDate: '', organism: '', resistance: '', ksd: '', isMDR: false }) : mc);
+      }
       function epLabsShownOn(ep, D) { return labDatesShownOn(ep, D).slice().reverse().flatMap(L => epLabsOnDate(ep, L).map(x => Object.assign({}, x, { dt: L }))); }
       function epLabsOnDate(ep, D) {
         const labs = ep.labs || {};
@@ -3991,10 +4016,12 @@ service cloud.firestore {
         patients.forEach(p => {
           (p.episodes || []).forEach(ep => {
             const D = targetDate;
-            const labs = epLabsShownOn(ep, D);
+            const freshLabs = epLabsShownOn(ep, D);
+            const labs = epLabsLatestOn(ep, D);
             const crclScr = labs.find(x => x.key === 'scr');
             const crcl = crclScr ? calcBVUBRenal(getPatientAge(p), p.gioiTinh, p.weight, p.height, Number(crclScr.v)).crcl : null;
-            const micro = (ep.microbiology || []).filter(mc => mc.orderDate === D || mc.resultDate === D);
+            const microToday = (ep.microbiology || []).filter(mc => mc.orderDate === D || mc.resultDate === D);
+            const micro = microShownOn(ep, D);
             const microLines = micro.map(mc => `${mc.sample || 'Mẫu'} ${fmtShort(mc.orderDate)}: ${mc.organism || 'Chờ KQ'}${mc.isMDR ? ' (VK đa kháng)' : ''}${mc.ksd ? ' (KSĐ: ' + mc.ksd + ')' : ''}`);
             const tdm = (ep.tdmHistory || []).filter(h => h.date === D && tdmHasResult(h));
             const others = epOtherTestsOn(ep, D);
@@ -4007,7 +4034,7 @@ service cloud.firestore {
             const canThiepParts = [...new Set([...clinInt, ...(clinInt.length ? [] : (savedAuto ? [savedAuto] : [])), ...ints.map(i => i.canThiep || i.vanDeCanThiep)].filter(Boolean))];
             const ctText = canThiepParts.join('; ');
             const tdmText = tdm.map(h => h.resultSummary).filter(Boolean).join('; ');
-            const hasData = labs.length || micro.length || tdm.length || others.length || clins.length || ints.length || savedAuto;
+            const hasData = freshLabs.length || microToday.length || tdm.length || others.length || clins.length || ints.length || savedAuto;
             if (!hasData) return;
             const dayAbx = dayAbxMeds(ep, D);
             const clsText = [...labs.map(x => `${x.dt && x.dt !== D ? '(' + fmtShort(x.dt) + ') ' : ''}${x.label}: ${x.v}`), ...(crcl !== null ? [`CrCl: ${crcl}`] : []), ...(tdmText ? [`TDM: ${tdmText}`] : []), ...microLines, ...otherLines].join('; ');
@@ -4043,17 +4070,17 @@ service cloud.firestore {
       // Tab 5 (chốt 17/12/2026): ô CLS/Vi sinh và ô Thuốc tự lấy từ Tab 2 / Tab 1, ghi ngắn gọn.
       function buildReportClsText(ep, D, p) {
         const parts = [];
-        const dates = ((ep.labs && ep.labs.dates) || []).filter(d => d <= D).sort();
-        const lastD = dates.filter(d => epLabsOnDate(ep, d).length).pop();
-        if (lastD) {
-          const labs = epLabsOnDate(ep, lastD);
+        const labs = epLabsLatestOn(ep, D);
+        if (labs.length) {
           const scr = labs.find(x => x.key === 'scr');
           const crcl = scr && p ? calcBVUBRenal(getPatientAge(p), p.gioiTinh, p.weight, p.height, Number(scr.v)).crcl : null;
-          parts.push(`${lastD !== D ? '(' + fmtShort(lastD) + ') ' : ''}${labs.map(x => `${x.label} ${x.v}`).join(', ')}${crcl !== null && crcl !== undefined && crcl !== '' ? `, CrCl ${crcl}` : ''}`);
+          let txt = '', prev = null;
+          labs.forEach((x, i) => { txt += (i ? ', ' : '') + (x.dt !== prev && x.dt !== D ? '(' + fmtShort(x.dt) + ') ' : '') + `${x.label} ${x.v}`; prev = x.dt; });
+          parts.push(`${txt}${crcl !== null && crcl !== undefined && crcl !== '' ? `, CrCl ${crcl}` : ''}`);
         }
         (ep.tdmHistory || []).filter(h => h.date === D && h.resultSummary).forEach(h => parts.push(`TDM: ${h.resultSummary}`));
         (ep.otherTests || []).filter(t => t.date && t.date <= D && dayDiff(t.date, D) <= 14).sort((a, b) => a.date.localeCompare(b.date)).forEach(t => parts.push(otherTestLine(t, true)));
-        (ep.microbiology || []).filter(mc => mc.orderDate && mc.orderDate <= D && dayDiff(mc.orderDate, D) <= 14).forEach(mc => {
+        microShownOn(ep, D).forEach(mc => {
           const hasRes = mc.resultDate && mc.resultDate <= D && mc.organism;
           parts.push(`Cấy ${mc.sample || ''} ${fmtShort(mc.orderDate)}: ${hasRes ? mc.organism + (mc.isMDR ? ' (đa kháng)' : '') + (mc.ksd ? ' – KSĐ: ' + mc.ksd : '') : 'chờ KQ'}`.replace(/\s+/g, ' '));
         });
@@ -4868,8 +4895,9 @@ service cloud.firestore {
               const labs = ep.labs || {};
               const Ls = labDatesShownOn(ep, D); // các ngày KQ CLS được nhập/sửa/lưu vào ngày D
               const has = (k, L) => labs[k] && labs[k][L] !== undefined && labs[k][L] !== '';
-              const ctmL = Ls.filter(L => ['wbc', 'neuPct', 'neuAbs', 'hgb', 'plt'].some(k => has(k, L))).pop() || '';
-              const scrL = Ls.filter(L => has('scr', L)).pop() || '';
+              const ctmL = labGroupDatesFor(ep, D, LAB_GROUP_KEYS[0]).pop() || '';
+              const scrL = labGroupDatesFor(ep, D, ['scr']).pop() || '';
+              const crpLs = labGroupDatesFor(ep, D, ['crp']), pctLs = labGroupDatesFor(ep, D, ['pct']);
               const v = (k) => { const L = ['scr'].includes(k) ? scrL : ctmL; return L && has(k, L) ? labs[k][L] : ''; };
               const hasCtm = !!ctmL;
               const scrVal = v('scr');
@@ -4880,13 +4908,13 @@ service cloud.firestore {
               const ints = (ep.interventions || []).filter(i => i.dateISO === D);
               let ctText = ints.map(i => i.vanDeCanThiep).filter(Boolean).join('\n');
               if (!ctText) ctText = clins.map(c => [c.autoIntervention, c.manualIntervention].filter(Boolean).join('; ')).filter(Boolean).join('\n') || buildAutoInterventionText(ep, D);
-              const micros = (ep.microbiology || []).filter(mc => mc.orderDate === D || mc.resultDate === D);
+              const micros = microShownOn(ep, D);
               const tdm = (ep.tdmHistory || []).filter(h => h.date === D && tdmHasResult(h));
               const isMdr = micros.some(mc => mc.isMDR) || ints.some(i => i.vkDaKhang === '1');
               rows.push(Object.assign({}, base, {
                 receiveDate: D, rowDate: D, soBenhAn: ep.soBenhAn || hisEpisodeSoBAOn(p, D),
                 ctmDate: ctmL, wbc: v('wbc'), neuPct: v('neuPct'), neuAbs: v('neuAbs'), hgb: v('hgb'), plt: v('plt'),
-                crpSeries: Ls.filter(L => has('crp', L)).map(L => `${fmtShort(L)}: ${labs.crp[L]}`).join('\n'), pctSeries: Ls.filter(L => has('pct', L)).map(L => `${fmtShort(L)}: ${labs.pct[L]}`).join('\n'),
+                crpSeries: crpLs.map(L => `${fmtShort(L)}: ${labs.crp[L]}`).join('\n'), pctSeries: pctLs.map(L => `${fmtShort(L)}: ${labs.pct[L]}`).join('\n'),
                 scrDate: scrL, scrVal, crcl,
                 abxMeds: abxMeds.map(m => medConfirmedByUser(m) ? m : Object.assign({}, m, { __unconfirmed: true })), refDateForDot: D,
                 medsPlain: abxMeds.map(m => formatMedForTable(m, D) + (medConfirmedByUser(m) ? '' : ' (chưa XN)')).join('\n'),
