@@ -613,8 +613,11 @@
   lock.tryLock(10000);
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var sheet = ss.getSheetByName("N1"); // ghi vào sheet N1
-    if (!sheet) throw new Error("Không tìm thấy sheet N1");
+    // ghi vào sheet "NỘI 1" (không phân biệt hoa thường, khoảng trắng)
+    var sheet = ss.getSheets().filter(function(sh) {
+      return sh.getName().normalize("NFC").replace(/\s+/g, "").toUpperCase() === "NỘI1";
+    })[0];
+    if (!sheet) throw new Error("Không tìm thấy sheet NỘI 1");
     var data = JSON.parse(e.postData.contents);
     (data.rows || []).forEach(function(r) {
       // Đúng 19 cột A->S mẫu "Can thiệp DLS nội trú BVUB .xlsx" (Sheet NỘI 1)
